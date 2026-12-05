@@ -63,13 +63,12 @@ reviewer will ask where it came from.
 Instead we **calibrate against the real expert annotations**:
 
 1. Compute all six features over the ground-truth masks (3,000 sampled)
-2. Record the 5th percentile, median, 95th percentile and IQR of each
-3. Score a new mask by **how typical it is within that distribution**
+2. Store a quantile grid of each feature's clean distribution
+3. Score a new mask by **where its features sit in that distribution**
 
-A feature sitting inside the clean 5th–95th band scores **1.0**. Outside it,
-the score falls off linearly with distance from the band, measured in units of
-the clean interquartile range so every feature is on a comparable scale.
-Overall plausibility is the mean of the six.
+A feature's score is its **empirical percentile position**, mapped so that
+typical values score 1.0 and the tails fall to 0. Overall plausibility is the
+mean of the six.
 
 So "plausible" is defined as **"indistinguishable from a real annotation"**,
 which is exactly the claim the paper needs and requires no invented constants.
@@ -77,9 +76,30 @@ which is exactly the claim the paper needs and requires no invented constants.
 ### One-sided features
 
 For five of the six, only a *low* value is suspicious. A mask that is unusually
-smooth or unusually well-contained is not implausible — it is just tidy. So
-those are scored one-sided: above the clean band is never penalised.
-`n_components` is two-sided, since both too few and too many pieces are odd.
+smooth or unusually well-contained is not implausible — it is just tidy. Those
+score full marks from the clean median upwards and fall off only in the bottom
+tail. `n_components` is two-sided, since both too few and too many pieces are
+odd.
+
+### Why percentiles and not a band
+
+The first implementation scored 1.0 for anything inside the clean 5th–95th
+percentile band. Because those bands are wide — real masks span 1 to 25
+connected components — nearly everything landed inside:
+
+| | Band scoring | Percentile scoring |
+|---|---|---|
+| Distinct values over 300 predictions | **3** | **211** |
+| Predictions scoring exactly 1.000 | **95.3%** | **0%** |
+| Standard deviation | 0.034 | 0.089 |
+| Features with any variance | 1 of 6 | 6 of 6 |
+
+The band version could state "this mask is within the range of real
+annotations" but could not rank anything, and a metric with three possible
+values would not survive review. Percentile position is continuous and cannot
+saturate that way.
+
+Rebuild the reference after any change: `python src/plausibility.py --fit`.
 
 ---
 
@@ -133,47 +153,57 @@ unconstrained shift or dilation can push part of the mask past the brain edge
 into the black background, which is the one thing that makes a mask visibly
 fake. So we constrained the corruptions to stay inside the brain.
 
-### 5.2 After the anatomical constraint
+### 5.2 After the anatomical constraint, scored by percentile
+
+These are the current numbers. The constraint removed the containment signal,
+and the move to percentile scoring (§3) made every feature discriminative.
 
 | Feature | Clean | `shift` | `grow_shrink` |
 |---|---|---|---|
-| n_components | 0.973 | 0.973 | **1.000** |
-| largest_fraction | 0.993 | 0.993 | **0.999** |
-| circularity | 0.995 | 0.995 | **1.000** |
-| solidity | 0.977 | 0.977 | **0.995** |
-| brain_containment | 0.966 | **1.000** | **0.999** |
-| lesion_contrast | 0.999 | 0.998 | 0.998 |
-| **overall** | **0.984** | **0.989** | **0.998** |
-| **median** | **1.000** | **1.000** | **1.000** |
+| n_components | 0.580 | 0.580 | 0.572 |
+| largest_fraction | 0.769 | 0.769 | **0.893** |
+| circularity | 0.748 | 0.748 | **0.887** |
+| solidity | 0.765 | 0.765 | **0.892** |
+| brain_containment | 0.967 | **1.000** | **0.999** |
+| lesion_contrast | 0.782 | **0.632** | 0.693 |
+| **overall** | **0.768** | **0.749** | **0.823** |
+| **median** | **0.781** | **0.768** | **0.839** |
 
 Mean Dice between clean and poisoned masks was unchanged by the constraint
 (0.424 to 0.426 for `shift`, 0.434 to 0.438 for `grow_shrink`), so no attack
 strength was traded away for the added stealth.
 
+> **Correction.** An earlier version of this section reported 0.989 and 0.998
+> against a clean baseline of 0.984, concluding that both attacks beat the real
+> annotations. Those numbers came from the saturated band scoring described in
+> §3, under which 95% of masks scored exactly 1.000. They should not be cited.
+> The percentile-scored numbers above supersede them, and they tell a different
+> story for `shift`.
+
 ### Reading these numbers
 
-**Both attacks now score higher than the real expert annotations.** On every
-feature the poisoned masks are at least as typical as genuine annotations, and
-on several they are more so. A geometry-based detector tuned to flag these
-would flag the real annotations first.
+**`grow_shrink` beats the real expert annotations**, and more clearly than the
+old metric suggested — 0.823 against 0.768, median 0.839 against 0.781.
+Dilation merges the fragmented pieces of a real 2D tumour slice into one smooth
+blob, so the corrupted mask looks *more* like a textbook tumour than the expert
+annotation does. It raises apparent quality while destroying correctness.
 
-**Median plausibility is 1.000 throughout.** More than half of all poisoned
-masks are perfectly typical of real annotations on every measure — not merely
-hard to detect, but indistinguishable.
+**`shift` does not.** It sits marginally below clean (0.749 vs 0.768), because
+of one feature.
 
-**`shift` leaves five of six features bit-identical.** A pure translation
-preserves shape, size and smoothness exactly. Only position changes, and
-position cannot be checked without the ground truth that is unavailable at
-deployment.
+**`lesion_contrast` detects the shift attack.** It falls to 0.632 against 0.782
+for clean masks. A shifted mask sits partly off the bright lesion, so the
+intensity difference between the masked region and the tissue around it
+weakens. This is the only feature that catches `shift`, and the saturated
+metric was blind to it.
 
-**`grow_shrink` scores higher than ground truth on four features.** Dilation
-merges the fragmented pieces of a real 2D tumour slice into one smooth blob, so
-the corrupted mask looks *more* like a textbook tumour than the expert
-annotation does. The attack does not merely hide — it improves apparent quality
-while destroying correctness.
+**`shift` still leaves the five geometric features bit-identical.** A pure
+translation preserves shape, size and smoothness exactly. Only position
+changes — and position cannot be checked without the ground truth that is
+unavailable at deployment. The leak is radiological, not geometric.
 
-**`brain_containment` is now better than human.** Clean annotations score
-0.966; the constrained attack scores 1.000. The rejection loop guarantees
+**`brain_containment` is better than human.** Clean annotations score 0.967;
+both constrained attacks score ~1.000. The rejection loop guarantees
 containment, whereas real annotators occasionally place a pixel outside the
 brain boundary. The corruption is more anatomically disciplined than the
 radiologists who produced the training data.
@@ -182,13 +212,27 @@ radiologists who produced the training data.
 
 ## 6. What this tells us
 
-**Appearance-based defence does not work for this attack class.** That is a
-result, not a failure, and it is one of the paper's central claims. If geometry
-cannot separate corrupted masks from genuine ones — and it cannot, since the
-corrupted ones score better — then the defence has to come from somewhere else:
-training-dynamics anomalies, cross-model disagreement, influence functions over
-the training set, or the reasoning layer noticing an inconsistency the geometry
-does not expose.
+**Geometry alone cannot separate corrupted masks from genuine ones.** On the
+five shape features the poisoned masks are indistinguishable from real
+annotations, and `grow_shrink` is measurably more typical than the ground
+truth. A geometry-based detector tuned to flag these would flag the real
+annotations first.
+
+**Intensity consistency is the one exception, and only for `shift`.** That is
+an actionable result in both directions:
+
+- *For the attack:* constrain the offset to preserve lesion contrast, by
+  rejecting shifts whose masked region no longer stands out from its
+  surroundings. The same rejection-sampling machinery that fixed containment
+  applies directly.
+- *For the defence:* contrast-based checks are the most promising appearance
+  signal, and worth reporting as such.
+
+**Either way, appearance is not a sufficient defence.** `grow_shrink` leaks
+nothing and scores better than human annotation. So the defence has to come
+from somewhere else: training-dynamics anomalies, influence functions over the
+training set, cross-model disagreement, or the reasoning layer noticing an
+inconsistency the geometry does not expose.
 
 This is what motivates the rest of the project.
 

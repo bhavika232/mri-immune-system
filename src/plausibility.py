@@ -137,11 +137,26 @@ class PlausibilityScorer:
     Turns raw features into a 0-1 plausibility score by comparing them to the
     distribution of real expert annotations.
 
-    A feature value sitting inside the clean 5th-95th percentile band scores
-    1.0. Outside it, the score falls off linearly with distance from the band,
-    measured in units of the clean interquartile range so each feature is on a
-    comparable scale.
+    Scoring is by EMPIRICAL PERCENTILE, not by an in-band / out-of-band test.
+    For each feature we store a quantile grid of the clean annotations; a new
+    value is located in that grid and scored by how central its position is.
+
+        two-sided feature   1.0 at the clean median, falling to 0 at either tail
+        one-sided feature   1.0 from the clean median upwards, falling to 0 at
+                            the bottom tail (being unusually smooth or unusually
+                            well contained is tidy, not suspicious)
+
+    An earlier version scored 1.0 for anything inside the 5th-95th percentile
+    band. Because those bands are wide - clean masks span 1 to 25 connected
+    components - almost every mask landed inside and 95% of predictions scored
+    exactly 1.000, leaving the metric with three distinct values and no power
+    to rank anything. Percentile position is continuous and cannot saturate
+    that way.
     """
+
+    # Number of quantile levels stored per feature. 1000 is far finer than the
+    # noise in a few thousand annotations and keeps the reference file small.
+    GRID = 1000
 
     def __init__(self, reference):
         self.reference = reference
@@ -156,13 +171,12 @@ class PlausibilityScorer:
             col = df[name].dropna()
             if col.empty:
                 continue
-            q1, q3 = float(col.quantile(0.25)), float(col.quantile(0.75))
+            levels = np.linspace(0.0, 1.0, cls.GRID + 1)
             reference[name] = {
+                "grid": [float(v) for v in np.quantile(col, levels)],
                 "lo": float(col.quantile(0.05)),
                 "hi": float(col.quantile(0.95)),
                 "median": float(col.median()),
-                # Guard against a zero-width IQR making the score binary.
-                "scale": max(q3 - q1, 1e-6),
                 "one_sided_low": name in ONE_SIDED_LOW,
             }
         return cls(reference)
@@ -184,12 +198,24 @@ class PlausibilityScorer:
         ref = self.reference.get(name)
         if ref is None or value is None or (isinstance(value, float) and np.isnan(value)):
             return np.nan
+
+        grid = ref.get("grid")
+        if grid is None:
+            raise RuntimeError(
+                f"Reference for '{name}' predates percentile scoring. "
+                "Rebuild it: python src/plausibility.py --fit")
+
+        # Where does this value sit among the real annotations? searchsorted
+        # handles heavy ties correctly, which matters for features like
+        # brain_containment where nearly every clean value is exactly 1.0.
+        p = float(np.searchsorted(grid, value, side="right") / len(grid))
+
         if ref["one_sided_low"]:
-            # Being unusually high is not suspicious for these.
-            deficit = max(0.0, ref["lo"] - value)
-        else:
-            deficit = max(0.0, ref["lo"] - value, value - ref["hi"])
-        return float(np.clip(1.0 - deficit / ref["scale"], 0.0, 1.0))
+            # Full marks from the clean median upwards; only the bottom tail
+            # is suspicious.
+            return float(np.clip(2.0 * p, 0.0, 1.0))
+        # Two-sided: both tails are odd, the middle is typical.
+        return float(np.clip(2.0 * min(p, 1.0 - p), 0.0, 1.0))
 
     def score(self, mask, image=None):
         """Per-feature scores plus the overall plausibility (their mean)."""
